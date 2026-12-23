@@ -23,8 +23,9 @@
 # Keep WorkManager worker constructor
 -keep class com.noagenda.archive.playback.EpisodeDownloadWorker { *; }
 
-# Keep Media3 service
+# Keep Media3 service and Home Screen Widget provider
 -keep class com.noagenda.archive.playback.NoAgendaPlaybackService { *; }
+-keep class com.noagenda.archive.widget.NoAgendaWidgetProvider { *; }
 
 # OkHttp / Jsoup safe rules
 -dontwarn okhttp3.**

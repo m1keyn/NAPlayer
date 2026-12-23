@@ -3,10 +3,13 @@ package com.noagenda.archive.playback
 import android.app.PendingIntent
 import android.content.Intent
 import android.media.audiofx.LoudnessEnhancer
-import android.os.Bundle
+import android.net.Uri
 import androidx.annotation.OptIn
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
+import androidx.media3.common.ForwardingPlayer
+import androidx.media3.common.MediaItem
+import androidx.media3.common.MediaMetadata
 import androidx.media3.common.Metadata
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
@@ -17,15 +20,13 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.extractor.metadata.id3.ChapterFrame
 import androidx.media3.extractor.metadata.id3.TextInformationFrame
+import androidx.media3.session.MediaLibraryService
 import androidx.media3.session.MediaSession
-import androidx.media3.session.MediaSessionService
-import androidx.media3.session.SessionCommand
-import androidx.media3.session.SessionResult
-import com.google.common.util.concurrent.Futures
-import com.google.common.util.concurrent.ListenableFuture
 import com.noagenda.archive.MainActivity
 import com.noagenda.archive.NoAgendaApp
 import com.noagenda.archive.data.model.Chapter
+import com.noagenda.archive.data.model.DownloadStatus
+import com.noagenda.archive.widget.NoAgendaWidgetUpdater
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -37,14 +38,27 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import java.io.File
 
+/**
+ * Background podcast playback service built on Media3 MediaLibraryService.
+ * Supports:
+ * - Android Auto car browse tree, completion progress badges, voice search, and steering-wheel skip intervals
+ * - Home Screen Widget cold-start resume & transport buttons
+ * - Lock screen & Bluetooth media controls
+ * - Skip Silence, Voice Boost (LoudnessEnhancer), ID3 CHAP fallback, and continuous progress persistence
+ */
 @OptIn(UnstableApi::class)
-class NoAgendaPlaybackService : MediaSessionService() {
+class NoAgendaPlaybackService : MediaLibraryService() {
 
     companion object {
         const val CMD_SET_SKIP_SILENCE = "com.noagenda.archive.SET_SKIP_SILENCE"
         const val CMD_SET_VOLUME_BOOST = "com.noagenda.archive.SET_VOLUME_BOOST"
         const val ARG_ENABLED = "enabled"
+
+        const val ACTION_WIDGET_PLAY_PAUSE = "com.noagenda.archive.SERVICE_WIDGET_PLAY_PAUSE"
+        const val ACTION_WIDGET_SKIP_BACK = "com.noagenda.archive.SERVICE_WIDGET_SKIP_BACK"
+        const val ACTION_WIDGET_SKIP_FORWARD = "com.noagenda.archive.SERVICE_WIDGET_SKIP_FORWARD"
 
         private val _id3Chapters = MutableStateFlow<Pair<String, List<Chapter>>?>(null)
         val id3Chapters: StateFlow<Pair<String, List<Chapter>>?> = _id3Chapters.asStateFlow()
@@ -52,10 +66,12 @@ class NoAgendaPlaybackService : MediaSessionService() {
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private lateinit var player: ExoPlayer
-    private var mediaSession: MediaSession? = null
+    private var mediaLibrarySession: MediaLibrarySession? = null
     private var loudnessEnhancer: LoudnessEnhancer? = null
     private var progressJob: Job? = null
     private var volumeBoostEnabled: Boolean = false
+    private var skipBackMs: Long = 15_000L
+    private var skipForwardMs: Long = 30_000L
 
     override fun onCreate() {
         super.onCreate()
@@ -63,7 +79,7 @@ class NoAgendaPlaybackService : MediaSessionService() {
         val repo = app.container.repository
 
         val okHttpFactory = OkHttpDataSource.Factory(app.container.okHttpClient)
-            .setUserAgent("NoAgendaArchiveAndroid/1.0")
+            .setUserAgent("NoAgendaArchiveAndroid/1.1")
         val dataSourceFactory = DefaultDataSource.Factory(this, okHttpFactory)
 
         val audioAttributes = AudioAttributes.Builder()
@@ -76,14 +92,20 @@ class NoAgendaPlaybackService : MediaSessionService() {
             .setAudioAttributes(audioAttributes, true)
             .setHandleAudioBecomingNoisy(true)
             .setWakeMode(C.WAKE_MODE_NETWORK)
+            .setSeekBackIncrementMs(skipBackMs)
+            .setSeekForwardIncrementMs(skipForwardMs)
             .build()
 
+        // Keep ExoPlayer settings & skip intervals synced live with user preferences
         serviceScope.launch {
-            val prefs = repo.prefs.getSnapshot()
-            player.skipSilenceEnabled = prefs.skipSilence
-            player.playbackParameters = PlaybackParameters(prefs.playbackSpeed)
-            volumeBoostEnabled = prefs.volumeBoost
-            applyVolumeBoost(prefs.volumeBoost)
+            repo.prefs.preferencesFlow.collect { prefs ->
+                skipBackMs = prefs.skipBackSeconds * 1000L
+                skipForwardMs = prefs.skipForwardSeconds * 1000L
+                player.skipSilenceEnabled = prefs.skipSilence
+                player.playbackParameters = PlaybackParameters(prefs.playbackSpeed)
+                volumeBoostEnabled = prefs.volumeBoost
+                applyVolumeBoost(prefs.volumeBoost)
+            }
         }
 
         val collectedId3Chapters = mutableListOf<Chapter>()
@@ -101,6 +123,7 @@ class NoAgendaPlaybackService : MediaSessionService() {
                     stopProgressSaver()
                     saveCurrentPosition(isPaused = true)
                 }
+                pushServiceWidgetUpdate()
             }
 
             override fun onPlaybackStateChanged(playbackState: Int) {
@@ -117,10 +140,11 @@ class NoAgendaPlaybackService : MediaSessionService() {
                 }
             }
 
-            override fun onMediaItemTransition(mediaItem: androidx.media3.common.MediaItem?, reason: Int) {
+            override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
                 collectedId3Chapters.clear()
                 id3ChapterEpisodeCode = mediaItem?.mediaId
                 _id3Chapters.value = null
+                pushServiceWidgetUpdate()
             }
 
             override fun onMetadata(metadata: Metadata) {
@@ -156,49 +180,93 @@ class NoAgendaPlaybackService : MediaSessionService() {
 
         attachLoudnessEnhancer(player.audioSessionId)
 
+        // Wrap ExoPlayer in a podcast-friendly ForwardingPlayer so Android Auto & steering-wheel
+        // Previous / Next buttons cleanly skip backward / forward by the user's configured interval!
+        val carFriendlyPlayer = object : ForwardingPlayer(player) {
+            override fun getAvailableCommands(): Player.Commands {
+                return super.getAvailableCommands()
+                    .buildUpon()
+                    .add(Player.COMMAND_SEEK_BACK)
+                    .add(Player.COMMAND_SEEK_FORWARD)
+                    .add(Player.COMMAND_SEEK_TO_PREVIOUS)
+                    .add(Player.COMMAND_SEEK_TO_NEXT)
+                    .add(Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM)
+                    .add(Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM)
+                    .build()
+            }
+
+            override fun isCommandAvailable(command: Int): Boolean {
+                return when (command) {
+                    Player.COMMAND_SEEK_BACK,
+                    Player.COMMAND_SEEK_FORWARD,
+                    Player.COMMAND_SEEK_TO_PREVIOUS,
+                    Player.COMMAND_SEEK_TO_NEXT -> true
+                    else -> super.isCommandAvailable(command)
+                }
+            }
+
+            override fun getSeekBackIncrement(): Long = skipBackMs
+            override fun getSeekForwardIncrement(): Long = skipForwardMs
+
+            override fun seekBack() {
+                seekBy(-skipBackMs)
+            }
+
+            override fun seekForward() {
+                seekBy(skipForwardMs)
+            }
+
+            override fun seekToPrevious() {
+                seekBy(-skipBackMs)
+            }
+
+            override fun seekToNext() {
+                seekBy(skipForwardMs)
+            }
+
+            override fun seekToPreviousMediaItem() {
+                seekBy(-skipBackMs)
+            }
+
+            override fun seekToNextMediaItem() {
+                seekBy(skipForwardMs)
+            }
+
+            private fun seekBy(deltaMs: Long) {
+                val dur = player.duration.takeIf { it > 0L } ?: Long.MAX_VALUE
+                val target = (player.currentPosition + deltaMs).coerceIn(0L, dur)
+                player.seekTo(target)
+                saveCurrentPosition(isPaused = !player.isPlaying)
+                pushServiceWidgetUpdate()
+            }
+        }
+
         val openAppIntent = PendingIntent.getActivity(
             this,
             0,
             Intent(this, MainActivity::class.java).apply {
                 flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                putExtra(MainActivity.EXTRA_OPEN_PLAYER, true)
             },
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        mediaSession = MediaSession.Builder(this, player)
-            .setSessionActivity(openAppIntent)
-            .setCallback(object : MediaSession.Callback {
-                override fun onConnect(
-                    session: MediaSession,
-                    controller: MediaSession.ControllerInfo
-                ): MediaSession.ConnectionResult {
-                    val sessionCommands = MediaSession.ConnectionResult.DEFAULT_SESSION_COMMANDS
-                        .buildUpon()
-                        .add(SessionCommand(CMD_SET_SKIP_SILENCE, Bundle.EMPTY))
-                        .add(SessionCommand(CMD_SET_VOLUME_BOOST, Bundle.EMPTY))
-                        .build()
-                    return MediaSession.ConnectionResult.AcceptedResultBuilder(session)
-                        .setAvailableSessionCommands(sessionCommands)
-                        .build()
-                }
-
-                override fun onCustomCommand(
-                    session: MediaSession,
-                    controller: MediaSession.ControllerInfo,
-                    customCommand: SessionCommand,
-                    args: Bundle
-                ): ListenableFuture<SessionResult> {
-                    val enabled = args.getBoolean(ARG_ENABLED, false)
-                    when (customCommand.customAction) {
-                        CMD_SET_SKIP_SILENCE -> player.skipSilenceEnabled = enabled
-                        CMD_SET_VOLUME_BOOST -> {
-                            volumeBoostEnabled = enabled
-                            applyVolumeBoost(enabled)
-                        }
+        val autoCallback = AndroidAutoLibraryCallback(
+            scope = serviceScope,
+            repository = repo,
+            onCustomToggleCommand = { action, enabled ->
+                when (action) {
+                    CMD_SET_SKIP_SILENCE -> player.skipSilenceEnabled = enabled
+                    CMD_SET_VOLUME_BOOST -> {
+                        volumeBoostEnabled = enabled
+                        applyVolumeBoost(enabled)
                     }
-                    return Futures.immediateFuture(SessionResult(SessionResult.RESULT_SUCCESS))
                 }
-            })
+            }
+        )
+
+        mediaLibrarySession = MediaLibrarySession.Builder(this, carFriendlyPlayer, autoCallback)
+            .setSessionActivity(openAppIntent)
             .build()
     }
 
@@ -241,10 +309,128 @@ class NoAgendaPlaybackService : MediaSessionService() {
         val repo = (application as NoAgendaApp).container.repository
         serviceScope.launch {
             repo.savePlaybackProgress(code, pos, dur, isPaused = isPaused)
+            if (isPaused) {
+                pushServiceWidgetUpdate()
+            }
         }
     }
 
-    override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaSession? = mediaSession
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        val res = super.onStartCommand(intent, flags, startId)
+        when (intent?.action) {
+            ACTION_WIDGET_PLAY_PAUSE -> handleWidgetPlayPause()
+            ACTION_WIDGET_SKIP_BACK -> handleWidgetSkip(forward = false)
+            ACTION_WIDGET_SKIP_FORWARD -> handleWidgetSkip(forward = true)
+        }
+        return res
+    }
+
+    private fun handleWidgetPlayPause() {
+        if (player.currentMediaItem != null) {
+            if (player.isPlaying) {
+                player.pause()
+            } else {
+                player.play()
+            }
+            pushServiceWidgetUpdate()
+            return
+        }
+
+        // Cold-start resume straight from Home Screen Widget or Android Auto!
+        serviceScope.launch {
+            val app = application as NoAgendaApp
+            val repo = app.container.repository
+            val prefs = repo.prefs.getSnapshot()
+            val targetCode = prefs.lastEpisodeCode
+                ?: repo.getEpisode("1916")?.code
+                ?: return@launch
+
+            val ep = repo.ensureEpisodeDetails(targetCode).getOrNull() ?: return@launch
+            val localFile = ep.localFilePath?.let { File(it) }
+            val uri: Uri = when {
+                ep.downloadStatus == DownloadStatus.DOWNLOADED && localFile != null && localFile.exists() -> {
+                    Uri.fromFile(localFile)
+                }
+                !ep.audioUrl.isNullOrBlank() -> Uri.parse(ep.audioUrl)
+                else -> return@launch
+            }
+
+            val savedPos = when {
+                prefs.lastEpisodeCode == ep.code && prefs.lastPositionMs > 0L -> prefs.lastPositionMs
+                ep.positionMs > 0L -> ep.positionMs
+                else -> 0L
+            }
+            val elapsed = System.currentTimeMillis() - prefs.lastPausedAtMs
+            val rewindMs = if (savedPos > 10_000L && elapsed > 120_000L) prefs.smartRewindSeconds * 1000L else 0L
+            val resumePos = (savedPos - rewindMs).coerceAtLeast(0L)
+
+            val metadata = MediaMetadata.Builder()
+                .setTitle(ep.fullTitle)
+                .setArtist("Adam Curry & John C. Dvorak")
+                .setAlbumTitle("No Agenda Show")
+                .setArtworkUri(Uri.parse(ep.bestArtworkUrl))
+                .build()
+
+            val mediaItem = MediaItem.Builder()
+                .setMediaId(ep.code)
+                .setUri(uri)
+                .setMediaMetadata(metadata)
+                .build()
+
+            player.setMediaItem(mediaItem, resumePos)
+            player.playbackParameters = PlaybackParameters(prefs.playbackSpeed)
+            player.skipSilenceEnabled = prefs.skipSilence
+            player.prepare()
+            player.play()
+            pushServiceWidgetUpdate()
+        }
+    }
+
+    private fun handleWidgetSkip(forward: Boolean) {
+        if (player.currentMediaItem == null) {
+            handleWidgetPlayPause()
+            return
+        }
+        val deltaMs = if (forward) skipForwardMs else -skipBackMs
+        val dur = player.duration.takeIf { it > 0L } ?: Long.MAX_VALUE
+        val target = (player.currentPosition + deltaMs).coerceIn(0L, dur)
+        player.seekTo(target)
+        saveCurrentPosition(isPaused = !player.isPlaying)
+        pushServiceWidgetUpdate()
+    }
+
+    private fun pushServiceWidgetUpdate() {
+        val code = player.currentMediaItem?.mediaId
+        if (code.isNullOrBlank()) {
+            NoAgendaWidgetUpdater.refreshFromStorage(this)
+            return
+        }
+        val isPlayingNow = player.isPlaying
+        val pos = player.currentPosition.coerceAtLeast(0L)
+        val dur = player.duration.coerceAtLeast(0L)
+        serviceScope.launch {
+            val app = application as NoAgendaApp
+            val ep = app.container.repository.getEpisode(code)
+            if (ep != null) {
+                val uiState = app.container.playerController.state.value
+                val chapterTitle = if (uiState.currentEpisode?.code == code) uiState.currentChapter?.title else null
+                val artUrl = if (uiState.currentEpisode?.code == code) uiState.activeArtworkUrl else ep.bestArtworkUrl
+                NoAgendaWidgetUpdater.updateFromSnapshot(
+                    this@NoAgendaPlaybackService,
+                    NoAgendaWidgetUpdater.snapshotFromEpisode(
+                        episode = ep,
+                        isPlaying = isPlayingNow,
+                        positionMs = pos,
+                        durationMs = dur.takeIf { it > 0L } ?: ep.effectiveDurationMs,
+                        chapterTitle = chapterTitle,
+                        artworkUrl = artUrl
+                    )
+                )
+            }
+        }
+    }
+
+    override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaLibrarySession? = mediaLibrarySession
 
     override fun onTaskRemoved(rootIntent: Intent?) {
         saveCurrentPosition(isPaused = !player.isPlaying)
@@ -258,11 +444,11 @@ class NoAgendaPlaybackService : MediaSessionService() {
         stopProgressSaver()
         runCatching { loudnessEnhancer?.release() }
         loudnessEnhancer = null
-        mediaSession?.run {
+        mediaLibrarySession?.run {
             player.release()
             release()
         }
-        mediaSession = null
+        mediaLibrarySession = null
         serviceScope.cancel()
         super.onDestroy()
     }

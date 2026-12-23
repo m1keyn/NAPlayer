@@ -51,9 +51,15 @@ import com.noagenda.archive.ui.theme.NoAgendaTheme
 
 class MainActivity : ComponentActivity() {
 
+    companion object {
+        const val EXTRA_OPEN_PLAYER = "com.noagenda.archive.EXTRA_OPEN_PLAYER"
+    }
+
     private val viewModel: MainViewModel by viewModels {
         MainViewModel.Factory((application as NoAgendaApp).container)
     }
+
+    private val openPlayerTrigger = androidx.compose.runtime.mutableIntStateOf(0)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -61,7 +67,10 @@ class MainActivity : ComponentActivity() {
         handleDeepLink(intent)
 
         setContent {
-            NoAgendaRootApp(viewModel = viewModel)
+            NoAgendaRootApp(
+                viewModel = viewModel,
+                openPlayerSignal = openPlayerTrigger.intValue
+            )
         }
     }
 
@@ -71,6 +80,9 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun handleDeepLink(intent: Intent?) {
+        if (intent?.getBooleanExtra(EXTRA_OPEN_PLAYER, false) == true) {
+            openPlayerTrigger.intValue += 1
+        }
         val data = intent?.data ?: return
         if (data.host?.contains("noagendashow.net", ignoreCase = true) == true) {
             val segments = data.pathSegments
@@ -78,13 +90,14 @@ class MainActivity : ComponentActivity() {
             val code = segments.getOrNull(listenIdx + 1)
             if (!code.isNullOrBlank()) {
                 viewModel.playEpisode(code, autoPlay = true)
+                openPlayerTrigger.intValue += 1
             }
         }
     }
 }
 
 @Composable
-private fun NoAgendaRootApp(viewModel: MainViewModel) {
+private fun NoAgendaRootApp(viewModel: MainViewModel, openPlayerSignal: Int) {
     val prefs by viewModel.preferences.collectAsStateWithLifecycle()
     val playbackState by viewModel.playbackState.collectAsStateWithLifecycle()
 
@@ -92,6 +105,12 @@ private fun NoAgendaRootApp(viewModel: MainViewModel) {
     var isPlayerExpanded by rememberSaveable { mutableStateOf(false) }
     var showSettings by remember { mutableStateOf(false) }
     val snackbarHostState = remember { SnackbarHostState() }
+
+    LaunchedEffect(openPlayerSignal) {
+        if (openPlayerSignal > 0) {
+            isPlayerExpanded = true
+        }
+    }
 
     LaunchedEffect(playbackState.errorMessage) {
         val msg = playbackState.errorMessage

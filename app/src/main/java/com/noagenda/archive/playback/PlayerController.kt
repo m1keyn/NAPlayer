@@ -499,6 +499,38 @@ class PlayerController(
         playEpisode(next.code, overrideStartPositionMs = null, autoPlay = true)
     }
 
+    private var lastWidgetPushMs = 0L
+    private var lastWidgetPlaying: Boolean? = null
+    private var lastWidgetChapterIdx: Int = -99
+    private var lastWidgetEpisodeCode: String? = null
+
+    private fun pushWidgetIfNeeded(force: Boolean = false) {
+        val s = _state.value
+        val ep = s.currentEpisode ?: return
+        val now = System.currentTimeMillis()
+        val stateChanged = lastWidgetPlaying != s.isPlaying ||
+            lastWidgetChapterIdx != s.currentChapterIndex ||
+            lastWidgetEpisodeCode != ep.code
+        if (!force && !stateChanged && (now - lastWidgetPushMs) < 5_000L) return
+
+        lastWidgetPushMs = now
+        lastWidgetPlaying = s.isPlaying
+        lastWidgetChapterIdx = s.currentChapterIndex
+        lastWidgetEpisodeCode = ep.code
+
+        com.noagenda.archive.widget.NoAgendaWidgetUpdater.updateFromSnapshot(
+            context,
+            com.noagenda.archive.widget.NoAgendaWidgetUpdater.snapshotFromEpisode(
+                episode = ep,
+                isPlaying = s.isPlaying,
+                positionMs = s.positionMs,
+                durationMs = s.durationMs.takeIf { it > 0L } ?: ep.effectiveDurationMs,
+                chapterTitle = s.currentChapter?.title,
+                artworkUrl = s.activeArtworkUrl
+            )
+        )
+    }
+
     private fun startPositionTicker() {
         tickerJob?.cancel()
         tickerJob = scope.launch {
@@ -526,6 +558,7 @@ class PlayerController(
                             isPlaying = controller.isPlaying
                         )
                     }
+                    pushWidgetIfNeeded()
                 }
                 delay(500L)
             }

@@ -68,6 +68,19 @@ class NoAgendaRepository(
     suspend fun getEpisode(code: String): Episode? = episodeDao.getByCode(code)
     suspend fun getEpisodeCount(): Int = episodeDao.count()
 
+    // Android Auto MediaLibraryService helpers
+    suspend fun getRecentlyPlayedForAuto(limit: Int = 25): List<Episode> = episodeDao.getRecentlyPlayedList(limit)
+    suspend fun getLatestForAuto(limit: Int = 50): List<Episode> = episodeDao.getLatestEpisodes(limit)
+    suspend fun getDownloadsForAuto(): List<Episode> = episodeDao.getDownloadedEpisodesList()
+    suspend fun getFavoritesForAuto(): List<Episode> = episodeDao.getFavoritesList()
+    suspend fun getYearsForAuto(): List<Int> = episodeDao.getDistinctYears()
+    suspend fun getEpisodesByYearForAuto(year: Int): List<Episode> = episodeDao.getEpisodesByYear(year)
+    suspend fun searchLocalForAuto(query: String, limit: Int = 30): List<Episode> = episodeDao.searchLocal(query.trim(), limit)
+    suspend fun getQueueForAuto(): List<Episode> {
+        val items = queueDao.getAllQueueItems()
+        return items.mapNotNull { episodeDao.getByCode(it.episodeCode) }
+    }
+
     private suspend fun fetchString(url: String): String = withContext(Dispatchers.IO) {
         val request = Request.Builder()
             .url(url)

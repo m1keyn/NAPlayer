@@ -1,3 +1,9 @@
 <resources>
     <string name="app_name">No Agenda Archive</string>
+    <string name="widget_description">Resume your last No Agenda episode, view album &amp; chapter art, control playback, and open Show Notes right from your home screen.</string>
+    <string name="widget_artwork_desc">Episode album artwork</string>
+    <string name="widget_shownotes_desc">Open episode Show Notes</string>
+    <string name="widget_skip_back_desc">Skip backward</string>
+    <string name="widget_play_pause_desc">Play or pause episode</string>
+    <string name="widget_skip_forward_desc">Skip forward</string>
 </resources>

@@ -55,6 +55,38 @@ interface EpisodeDao {
     @Query("SELECT * FROM episodes WHERE numericCode < :currentNumeric ORDER BY numericCode DESC LIMIT 1")
     suspend fun getPreviousChronological(currentNumeric: Double): Episode?
 
+    // Android Auto MediaLibraryService browse tree & voice search queries
+    @Query("SELECT * FROM episodes ORDER BY numericCode DESC LIMIT :limit")
+    suspend fun getLatestEpisodes(limit: Int = 50): List<Episode>
+
+    @Query("SELECT DISTINCT year FROM episodes WHERE year > 0 ORDER BY year DESC")
+    suspend fun getDistinctYears(): List<Int>
+
+    @Query("SELECT * FROM episodes WHERE year = :year ORDER BY numericCode DESC")
+    suspend fun getEpisodesByYear(year: Int): List<Episode>
+
+    @Query("SELECT * FROM episodes WHERE downloadStatus = ${DownloadStatus.DOWNLOADED} ORDER BY numericCode DESC")
+    suspend fun getDownloadedEpisodesList(): List<Episode>
+
+    @Query("SELECT * FROM episodes WHERE lastPlayedAt > 0 ORDER BY lastPlayedAt DESC LIMIT :limit")
+    suspend fun getRecentlyPlayedList(limit: Int = 25): List<Episode>
+
+    @Query("SELECT * FROM episodes WHERE isFavorite = 1 ORDER BY numericCode DESC")
+    suspend fun getFavoritesList(): List<Episode>
+
+    @Query(
+        """
+        SELECT * FROM episodes
+        WHERE code LIKE '%' || :query || '%'
+           OR title LIKE '%' || :query || '%'
+           OR fullTitle LIKE '%' || :query || '%'
+           OR dateDisplay LIKE '%' || :query || '%'
+        ORDER BY numericCode DESC
+        LIMIT :limit
+        """
+    )
+    suspend fun searchLocal(query: String, limit: Int = 30): List<Episode>
+
     @Insert(onConflict = OnConflictStrategy.IGNORE)
     suspend fun insertIgnore(episodes: List<Episode>)
 
