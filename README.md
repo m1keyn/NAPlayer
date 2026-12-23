@@ -4,7 +4,7 @@ A dedicated Android podcast player built exclusively for the complete **No Agend
 
 ## Download & Install on Android
 
-1. Download the latest **`NoAgendaArchive-v1.0.0.apk`** from the [Releases](https://github.com/m1keyn/NAPlayer/releases) page on your phone.
+1. Tap **[Download NoAgendaArchive-v1.0.0.apk (3.1 MB)](https://github.com/m1keyn/NAPlayer/raw/main/releases/NoAgendaArchive-v1.0.0.apk)** on your Android phone.
 2. Tap the downloaded APK in your browser/Files app.
 3. If Android prompts you, enable **Install unknown apps** for your browser or Files app, then tap **Install**.
 
