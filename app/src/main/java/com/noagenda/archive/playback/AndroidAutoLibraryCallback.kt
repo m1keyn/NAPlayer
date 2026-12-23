@@ -5,7 +5,9 @@ import android.os.Bundle
 import androidx.annotation.OptIn
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
+import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.session.CommandButton
 import androidx.media3.session.LibraryResult
 import androidx.media3.session.MediaConstants
 import androidx.media3.session.MediaLibraryService.LibraryParams
@@ -17,6 +19,7 @@ import androidx.media3.session.SessionResult
 import com.google.common.collect.ImmutableList
 import com.google.common.util.concurrent.Futures
 import com.google.common.util.concurrent.ListenableFuture
+import com.noagenda.archive.R
 import com.noagenda.archive.data.NoAgendaRepository
 import com.noagenda.archive.data.model.DownloadStatus
 import com.noagenda.archive.data.model.Episode
@@ -26,18 +29,20 @@ import kotlinx.coroutines.guava.future
 import java.io.File
 
 /**
- * Full Android Auto & MediaBrowserService browse tree, voice search, and auto-resume
- * callback for Media3's MediaLibrarySession.
+ * Full Android Auto & MediaBrowserService browse tree, custom transport buttons,
+ * playback resumption, voice search, and auto-resume callback for Media3's MediaLibrarySession.
  */
 @OptIn(UnstableApi::class)
 class AndroidAutoLibraryCallback(
     private val scope: CoroutineScope,
     private val repository: NoAgendaRepository,
-    private val onCustomToggleCommand: (action: String, enabled: Boolean) -> Unit
+    private val customLayoutButtons: List<CommandButton>,
+    private val onCustomCommandAction: (action: String, args: Bundle) -> Unit
 ) : MediaLibrarySession.Callback {
 
     companion object {
         const val ROOT_ID = "na_root"
+        const val RECENT_ROOT_ID = "na_recent_root"
         const val CAT_CONTINUE = "na_continue"
         const val CAT_QUEUE = "na_queue"
         const val CAT_DOWNLOADS = "na_downloads"
@@ -45,6 +50,37 @@ class AndroidAutoLibraryCallback(
         const val CAT_YEARS = "na_years"
         const val CAT_FAVORITES = "na_favorites"
         const val YEAR_PREFIX = "na_year_"
+
+        fun buildCarCustomLayout(): List<CommandButton> {
+            val skipBackBtn = CommandButton.Builder(CommandButton.ICON_SKIP_BACK_15)
+                .setDisplayName("Skip Back")
+                .setIconResId(R.drawable.ic_widget_replay)
+                .setSessionCommand(SessionCommand(NoAgendaPlaybackService.CMD_SKIP_BACK, Bundle.EMPTY))
+                .build()
+            val skipForwardBtn = CommandButton.Builder(CommandButton.ICON_SKIP_FORWARD_30)
+                .setDisplayName("Skip Forward")
+                .setIconResId(R.drawable.ic_widget_forward)
+                .setSessionCommand(SessionCommand(NoAgendaPlaybackService.CMD_SKIP_FORWARD, Bundle.EMPTY))
+                .build()
+            val speedBtn = CommandButton.Builder(CommandButton.ICON_PLAYBACK_SPEED)
+                .setDisplayName("Speed")
+                .setSessionCommand(SessionCommand(NoAgendaPlaybackService.CMD_CYCLE_SPEED, Bundle.EMPTY))
+                .build()
+            return listOf(skipBackBtn, skipForwardBtn, speedBtn)
+        }
+
+        fun buildSessionExtras(): Bundle = Bundle().apply {
+            putBoolean(MediaConstants.EXTRAS_KEY_SLOT_RESERVATION_SEEK_TO_PREV, true)
+            putBoolean(MediaConstants.EXTRAS_KEY_SLOT_RESERVATION_SEEK_TO_NEXT, true)
+            putInt(
+                MediaConstants.EXTRAS_KEY_CONTENT_STYLE_BROWSABLE,
+                MediaConstants.EXTRAS_VALUE_CONTENT_STYLE_LIST_ITEM
+            )
+            putInt(
+                MediaConstants.EXTRAS_KEY_CONTENT_STYLE_PLAYABLE,
+                MediaConstants.EXTRAS_VALUE_CONTENT_STYLE_LIST_ITEM
+            )
+        }
     }
 
     override fun onConnect(
@@ -53,11 +89,31 @@ class AndroidAutoLibraryCallback(
     ): MediaSession.ConnectionResult {
         val sessionCommands = MediaSession.ConnectionResult.DEFAULT_SESSION_AND_LIBRARY_COMMANDS
             .buildUpon()
+            .add(SessionCommand(NoAgendaPlaybackService.CMD_SKIP_BACK, Bundle.EMPTY))
+            .add(SessionCommand(NoAgendaPlaybackService.CMD_SKIP_FORWARD, Bundle.EMPTY))
+            .add(SessionCommand(NoAgendaPlaybackService.CMD_CYCLE_SPEED, Bundle.EMPTY))
             .add(SessionCommand(NoAgendaPlaybackService.CMD_SET_SKIP_SILENCE, Bundle.EMPTY))
             .add(SessionCommand(NoAgendaPlaybackService.CMD_SET_VOLUME_BOOST, Bundle.EMPTY))
             .build()
+
+        val playerCommands = MediaSession.ConnectionResult.DEFAULT_PLAYER_COMMANDS
+            .buildUpon()
+            .add(Player.COMMAND_PLAY_PAUSE)
+            .add(Player.COMMAND_SEEK_IN_CURRENT_MEDIA_ITEM)
+            .add(Player.COMMAND_SEEK_BACK)
+            .add(Player.COMMAND_SEEK_FORWARD)
+            .add(Player.COMMAND_SEEK_TO_PREVIOUS)
+            .add(Player.COMMAND_SEEK_TO_NEXT)
+            .add(Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM)
+            .add(Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM)
+            .add(Player.COMMAND_SET_SPEED_AND_PITCH)
+            .build()
+
         return MediaSession.ConnectionResult.AcceptedResultBuilder(session)
             .setAvailableSessionCommands(sessionCommands)
+            .setAvailablePlayerCommands(playerCommands)
+            .setCustomLayout(customLayoutButtons)
+            .setSessionExtras(buildSessionExtras())
             .build()
     }
 
@@ -67,8 +123,7 @@ class AndroidAutoLibraryCallback(
         customCommand: SessionCommand,
         args: Bundle
     ): ListenableFuture<SessionResult> {
-        val enabled = args.getBoolean(NoAgendaPlaybackService.ARG_ENABLED, false)
-        onCustomToggleCommand(customCommand.customAction, enabled)
+        onCustomCommandAction(customCommand.customAction, args)
         return Futures.immediateFuture(SessionResult(SessionResult.RESULT_SUCCESS))
     }
 
@@ -77,23 +132,15 @@ class AndroidAutoLibraryCallback(
         browser: MediaSession.ControllerInfo,
         params: LibraryParams?
     ): ListenableFuture<LibraryResult<MediaItem>> {
-        val rootExtras = Bundle().apply {
-            putInt(
-                MediaConstants.EXTRAS_KEY_CONTENT_STYLE_BROWSABLE,
-                MediaConstants.EXTRAS_VALUE_CONTENT_STYLE_LIST_ITEM
-            )
-            putInt(
-                MediaConstants.EXTRAS_KEY_CONTENT_STYLE_PLAYABLE,
-                MediaConstants.EXTRAS_VALUE_CONTENT_STYLE_LIST_ITEM
-            )
-            putBoolean(MediaConstants.EXTRAS_KEY_SLOT_RESERVATION_SEEK_TO_PREV, true)
-            putBoolean(MediaConstants.EXTRAS_KEY_SLOT_RESERVATION_SEEK_TO_NEXT, true)
-        }
+        val rootExtras = buildSessionExtras()
+        val isRecent = params?.isRecent == true
+        val rootId = if (isRecent) RECENT_ROOT_ID else ROOT_ID
+
         val rootItem = MediaItem.Builder()
-            .setMediaId(ROOT_ID)
+            .setMediaId(rootId)
             .setMediaMetadata(
                 MediaMetadata.Builder()
-                    .setTitle("No Agenda Archive")
+                    .setTitle(if (isRecent) "Continue Listening" else "No Agenda Archive")
                     .setIsBrowsable(true)
                     .setIsPlayable(false)
                     .setMediaType(MediaMetadata.MEDIA_TYPE_FOLDER_MIXED)
@@ -105,7 +152,10 @@ class AndroidAutoLibraryCallback(
         return Futures.immediateFuture(
             LibraryResult.ofItem(
                 rootItem,
-                LibraryParams.Builder().setExtras(rootExtras).build()
+                LibraryParams.Builder()
+                    .setRecent(isRecent)
+                    .setExtras(rootExtras)
+                    .build()
             )
         )
     }
@@ -118,12 +168,18 @@ class AndroidAutoLibraryCallback(
         pageSize: Int,
         params: LibraryParams?
     ): ListenableFuture<LibraryResult<ImmutableList<MediaItem>>> = scope.future {
-        // Ensure archive is populated if Android Auto connects before the app was ever opened
         if (repository.getEpisodeCount() == 0) {
             repository.syncArchive()
         }
 
         val items: List<MediaItem> = when {
+            parentId == RECENT_ROOT_ID -> {
+                val prefs = repository.prefs.getSnapshot()
+                val ep = prefs.lastEpisodeCode?.let { repository.getEpisode(it) }
+                    ?: repository.getRecentlyPlayedForAuto(1).firstOrNull()
+                    ?: repository.getLatestForAuto(1).firstOrNull()
+                if (ep != null) listOf(episodeToMediaItem(ep)) else emptyList()
+            }
             parentId == ROOT_ID -> listOf(
                 browsableFolder(CAT_CONTINUE, "Continue Listening", "Resume recent & in-progress shows"),
                 browsableFolder(CAT_LATEST, "Latest Episodes", "Newest No Agenda archive shows"),
@@ -132,8 +188,12 @@ class AndroidAutoLibraryCallback(
                 browsableFolder(CAT_YEARS, "Browse by Year", "Complete 2007–2026 archive"),
                 browsableFolder(CAT_FAVORITES, "Favorites", "Starred classic episodes")
             )
-            parentId == CAT_CONTINUE -> repository.getRecentlyPlayedForAuto(25).map { episodeToMediaItem(it) }
-            parentId == CAT_LATEST -> repository.getLatestForAuto(60).map { episodeToMediaItem(it) }
+            parentId == CAT_CONTINUE -> {
+                val recent = repository.getRecentlyPlayedForAuto(15)
+                if (recent.isNotEmpty()) recent.map { episodeToMediaItem(it) }
+                else repository.getLatestForAuto(10).map { episodeToMediaItem(it) }
+            }
+            parentId == CAT_LATEST -> repository.getLatestForAuto(25).map { episodeToMediaItem(it) }
             parentId == CAT_DOWNLOADS -> repository.getDownloadsForAuto().map { episodeToMediaItem(it) }
             parentId == CAT_QUEUE -> repository.getQueueForAuto().map { episodeToMediaItem(it) }
             parentId == CAT_FAVORITES -> repository.getFavoritesForAuto().map { episodeToMediaItem(it) }
@@ -149,7 +209,7 @@ class AndroidAutoLibraryCallback(
             else -> emptyList()
         }
 
-        val paged = if (pageSize > 0 && page >= 0) {
+        val paged = if (pageSize > 0 && page >= 0 && items.size > pageSize) {
             val from = (page * pageSize).coerceAtMost(items.size)
             val to = (from + pageSize).coerceAtMost(items.size)
             items.subList(from, to)
@@ -174,7 +234,7 @@ class AndroidAutoLibraryCallback(
         query: String,
         params: LibraryParams?
     ): ListenableFuture<LibraryResult<Void>> = scope.future {
-        val matches = repository.searchLocalForAuto(query, 30)
+        val matches = repository.searchLocalForAuto(query, 20)
         session.notifySearchResultChanged(browser, query, matches.size, params)
         LibraryResult.ofVoid()
     }
@@ -187,8 +247,33 @@ class AndroidAutoLibraryCallback(
         pageSize: Int,
         params: LibraryParams?
     ): ListenableFuture<LibraryResult<ImmutableList<MediaItem>>> = scope.future {
-        val matches = repository.searchLocalForAuto(query, 30).map { episodeToMediaItem(it) }
+        val matches = repository.searchLocalForAuto(query, 20).map { episodeToMediaItem(it) }
         LibraryResult.ofItemList(ImmutableList.copyOf(matches), params)
+    }
+
+    /**
+     * Enables Android Auto & System Media Resumption when starting the car or pressing play on Bluetooth!
+     */
+    override fun onPlaybackResumption(
+        mediaSession: MediaSession,
+        controller: MediaSession.ControllerInfo
+    ): ListenableFuture<MediaItemsWithStartPosition> = scope.future {
+        val prefs = repository.prefs.getSnapshot()
+        val code = prefs.lastEpisodeCode
+            ?: repository.getRecentlyPlayedForAuto(1).firstOrNull()?.code
+            ?: repository.getLatestForAuto(1).firstOrNull()?.code
+            ?: "1916"
+        val resolved = resolveEpisodeMediaItem(code)
+            ?: return@future MediaItemsWithStartPosition(emptyList(), 0, 0L)
+        val (item, ep) = resolved
+        val savedPos = when {
+            prefs.lastEpisodeCode == ep.code && prefs.lastPositionMs > 0L -> prefs.lastPositionMs
+            ep.positionMs > 0L -> ep.positionMs
+            else -> 0L
+        }
+        val elapsed = System.currentTimeMillis() - prefs.lastPausedAtMs
+        val rewind = if (savedPos > 10_000L && elapsed > 120_000L) prefs.smartRewindSeconds * 1000L else 0L
+        MediaItemsWithStartPosition(listOf(item), 0, (savedPos - rewind).coerceAtLeast(0L))
     }
 
     /**
@@ -207,13 +292,11 @@ class AndroidAutoLibraryCallback(
         val prefs = repository.prefs.getSnapshot()
 
         for ((idx, item) in mediaItems.withIndex()) {
-            // If caller already supplied a playable URI (e.g. our own PlayerController), keep it as-is
             if (item.localConfiguration?.uri != null) {
                 resolved.add(item)
                 continue
             }
 
-            // Handle voice query like "Play episode 1000" where mediaId may be empty and searchQuery is set
             val code = item.mediaId.takeIf { it.isNotBlank() }
                 ?: item.requestMetadata.searchQuery?.let { q ->
                     Regex("""\b(\d+(?:\.\d+)?)\b""").find(q)?.groupValues?.getOrNull(1)
@@ -222,15 +305,8 @@ class AndroidAutoLibraryCallback(
                 ?: prefs.lastEpisodeCode
                 ?: "1916"
 
-            val ep = repository.ensureEpisodeDetails(code).getOrNull() ?: continue
-            val localFile = ep.localFilePath?.let { File(it) }
-            val uri = when {
-                ep.downloadStatus == DownloadStatus.DOWNLOADED && localFile != null && localFile.exists() -> {
-                    Uri.fromFile(localFile)
-                }
-                !ep.audioUrl.isNullOrBlank() -> Uri.parse(ep.audioUrl)
-                else -> continue
-            }
+            val pair = resolveEpisodeMediaItem(code) ?: continue
+            val (playableItem, ep) = pair
 
             if (idx == startIndex.coerceAtLeast(0) && effectiveStartPos <= 0L && prefs.rememberPosition && !ep.isPlayed && ep.positionMs > 0L) {
                 val elapsed = System.currentTimeMillis() - prefs.lastPausedAtMs
@@ -238,13 +314,7 @@ class AndroidAutoLibraryCallback(
                 effectiveStartPos = (ep.positionMs - rewind).coerceAtLeast(0L)
             }
 
-            resolved.add(
-                MediaItem.Builder()
-                    .setMediaId(ep.code)
-                    .setUri(uri)
-                    .setMediaMetadata(buildEpisodeMetadata(ep))
-                    .build()
-            )
+            resolved.add(playableItem)
         }
 
         val safeIndex = startIndex.coerceIn(0, (resolved.size - 1).coerceAtLeast(0))
@@ -263,24 +333,28 @@ class AndroidAutoLibraryCallback(
                 continue
             }
             val code = item.mediaId.takeIf { it.isNotBlank() } ?: continue
-            val ep = repository.ensureEpisodeDetails(code).getOrNull() ?: continue
-            val localFile = ep.localFilePath?.let { File(it) }
-            val uri = when {
-                ep.downloadStatus == DownloadStatus.DOWNLOADED && localFile != null && localFile.exists() -> {
-                    Uri.fromFile(localFile)
-                }
-                !ep.audioUrl.isNullOrBlank() -> Uri.parse(ep.audioUrl)
-                else -> continue
-            }
-            out.add(
-                MediaItem.Builder()
-                    .setMediaId(ep.code)
-                    .setUri(uri)
-                    .setMediaMetadata(buildEpisodeMetadata(ep))
-                    .build()
-            )
+            val pair = resolveEpisodeMediaItem(code) ?: continue
+            out.add(pair.first)
         }
         out
+    }
+
+    private suspend fun resolveEpisodeMediaItem(code: String): Pair<MediaItem, Episode>? {
+        val ep = repository.ensureEpisodeDetails(code).getOrNull() ?: return null
+        val localFile = ep.localFilePath?.let { File(it) }
+        val uri = when {
+            ep.downloadStatus == DownloadStatus.DOWNLOADED && localFile != null && localFile.exists() -> {
+                Uri.fromFile(localFile)
+            }
+            !ep.audioUrl.isNullOrBlank() -> Uri.parse(ep.audioUrl)
+            else -> return null
+        }
+        val item = MediaItem.Builder()
+            .setMediaId(ep.code)
+            .setUri(uri)
+            .setMediaMetadata(buildEpisodeMetadata(ep))
+            .build()
+        return item to ep
     }
 
     private fun browsableFolder(id: String, title: String, subtitle: String): MediaItem {
@@ -316,6 +390,12 @@ class AndroidAutoLibraryCallback(
             if (ep.progressFraction > 0f && !ep.isPlayed) {
                 putDouble(MediaConstants.EXTRAS_KEY_COMPLETION_PERCENTAGE, ep.progressFraction.toDouble())
             }
+            val dlStatus = when (ep.downloadStatus) {
+                DownloadStatus.DOWNLOADED -> MediaConstants.EXTRAS_VALUE_STATUS_DOWNLOADED
+                DownloadStatus.DOWNLOADING -> MediaConstants.EXTRAS_VALUE_STATUS_DOWNLOADING
+                else -> MediaConstants.EXTRAS_VALUE_STATUS_NOT_DOWNLOADED
+            }
+            putLong(MediaConstants.EXTRAS_KEY_DOWNLOAD_STATUS, dlStatus)
         }
         val subtitle = buildString {
             append(ep.dateDisplay)
@@ -327,6 +407,7 @@ class AndroidAutoLibraryCallback(
         }
         return MediaMetadata.Builder()
             .setTitle(ep.fullTitle)
+            .setDisplayTitle(ep.fullTitle)
             .setSubtitle(subtitle)
             .setArtist("Adam Curry & John C. Dvorak")
             .setAlbumTitle("No Agenda Show")

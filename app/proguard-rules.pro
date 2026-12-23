@@ -23,9 +23,15 @@
 # Keep WorkManager worker constructor
 -keep class com.noagenda.archive.playback.EpisodeDownloadWorker { *; }
 
-# Keep Media3 service and Home Screen Widget provider
+# Keep Media3 service, Android Auto legacy session/browser bridges, and Home Screen Widget provider
 -keep class com.noagenda.archive.playback.NoAgendaPlaybackService { *; }
+-keep class com.noagenda.archive.playback.AndroidAutoLibraryCallback { *; }
 -keep class com.noagenda.archive.widget.NoAgendaWidgetProvider { *; }
+-keep class androidx.media3.session.** { *; }
+-keep class androidx.media.** { *; }
+-keep class android.support.v4.media.** { *; }
+-dontwarn androidx.media3.**
+-dontwarn android.support.v4.media.**
 
 # OkHttp / Jsoup safe rules
 -dontwarn okhttp3.**

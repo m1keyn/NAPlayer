@@ -4,6 +4,7 @@ import android.app.PendingIntent
 import android.content.Intent
 import android.media.audiofx.LoudnessEnhancer
 import android.net.Uri
+import android.os.Bundle
 import androidx.annotation.OptIn
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
@@ -20,10 +21,12 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.extractor.metadata.id3.ChapterFrame
 import androidx.media3.extractor.metadata.id3.TextInformationFrame
+import androidx.media3.session.DefaultMediaNotificationProvider
 import androidx.media3.session.MediaLibraryService
 import androidx.media3.session.MediaSession
 import com.noagenda.archive.MainActivity
 import com.noagenda.archive.NoAgendaApp
+import com.noagenda.archive.R
 import com.noagenda.archive.data.model.Chapter
 import com.noagenda.archive.data.model.DownloadStatus
 import com.noagenda.archive.widget.NoAgendaWidgetUpdater
@@ -43,7 +46,8 @@ import java.io.File
 /**
  * Background podcast playback service built on Media3 MediaLibraryService.
  * Supports:
- * - Android Auto car browse tree, completion progress badges, voice search, and steering-wheel skip intervals
+ * - Android Auto car browse tree, Now Playing controls (Play/Pause, Skip Back, Skip Forward, Speed),
+ *   playback resumption, voice search, and steering-wheel skip intervals
  * - Home Screen Widget cold-start resume & transport buttons
  * - Lock screen & Bluetooth media controls
  * - Skip Silence, Voice Boost (LoudnessEnhancer), ID3 CHAP fallback, and continuous progress persistence
@@ -54,11 +58,16 @@ class NoAgendaPlaybackService : MediaLibraryService() {
     companion object {
         const val CMD_SET_SKIP_SILENCE = "com.noagenda.archive.SET_SKIP_SILENCE"
         const val CMD_SET_VOLUME_BOOST = "com.noagenda.archive.SET_VOLUME_BOOST"
+        const val CMD_SKIP_BACK = "com.noagenda.archive.CMD_SKIP_BACK"
+        const val CMD_SKIP_FORWARD = "com.noagenda.archive.CMD_SKIP_FORWARD"
+        const val CMD_CYCLE_SPEED = "com.noagenda.archive.CMD_CYCLE_SPEED"
         const val ARG_ENABLED = "enabled"
 
         const val ACTION_WIDGET_PLAY_PAUSE = "com.noagenda.archive.SERVICE_WIDGET_PLAY_PAUSE"
         const val ACTION_WIDGET_SKIP_BACK = "com.noagenda.archive.SERVICE_WIDGET_SKIP_BACK"
         const val ACTION_WIDGET_SKIP_FORWARD = "com.noagenda.archive.SERVICE_WIDGET_SKIP_FORWARD"
+
+        private val SPEED_CYCLE = listOf(1.0f, 1.25f, 1.5f, 1.75f, 2.0f)
 
         private val _id3Chapters = MutableStateFlow<Pair<String, List<Chapter>>?>(null)
         val id3Chapters: StateFlow<Pair<String, List<Chapter>>?> = _id3Chapters.asStateFlow()
@@ -78,8 +87,14 @@ class NoAgendaPlaybackService : MediaLibraryService() {
         val app = application as NoAgendaApp
         val repo = app.container.repository
 
+        // Explicit MediaNotificationProvider with crisp monochrome small icon for Android Auto & lock screen
+        val notificationProvider = DefaultMediaNotificationProvider(this).apply {
+            setSmallIcon(R.drawable.ic_notification_na)
+        }
+        setMediaNotificationProvider(notificationProvider)
+
         val okHttpFactory = OkHttpDataSource.Factory(app.container.okHttpClient)
-            .setUserAgent("NoAgendaArchiveAndroid/1.1")
+            .setUserAgent("NoAgendaArchiveAndroid/1.1.1")
         val dataSourceFactory = DefaultDataSource.Factory(this, okHttpFactory)
 
         val audioAttributes = AudioAttributes.Builder()
@@ -96,7 +111,6 @@ class NoAgendaPlaybackService : MediaLibraryService() {
             .setSeekForwardIncrementMs(skipForwardMs)
             .build()
 
-        // Keep ExoPlayer settings & skip intervals synced live with user preferences
         serviceScope.launch {
             repo.prefs.preferencesFlow.collect { prefs ->
                 skipBackMs = prefs.skipBackSeconds * 1000L
@@ -180,12 +194,14 @@ class NoAgendaPlaybackService : MediaLibraryService() {
 
         attachLoudnessEnhancer(player.audioSessionId)
 
-        // Wrap ExoPlayer in a podcast-friendly ForwardingPlayer so Android Auto & steering-wheel
-        // Previous / Next buttons cleanly skip backward / forward by the user's configured interval!
+        // Wrap ExoPlayer so Android Auto, Bluetooth AVRCP, and steering-wheel buttons always
+        // see Prev/Next/SeekBack/SeekForward as enabled and skip cleanly by podcast intervals!
         val carFriendlyPlayer = object : ForwardingPlayer(player) {
             override fun getAvailableCommands(): Player.Commands {
                 return super.getAvailableCommands()
                     .buildUpon()
+                    .add(Player.COMMAND_PLAY_PAUSE)
+                    .add(Player.COMMAND_SEEK_IN_CURRENT_MEDIA_ITEM)
                     .add(Player.COMMAND_SEEK_BACK)
                     .add(Player.COMMAND_SEEK_FORWARD)
                     .add(Player.COMMAND_SEEK_TO_PREVIOUS)
@@ -197,48 +213,29 @@ class NoAgendaPlaybackService : MediaLibraryService() {
 
             override fun isCommandAvailable(command: Int): Boolean {
                 return when (command) {
+                    Player.COMMAND_PLAY_PAUSE,
+                    Player.COMMAND_SEEK_IN_CURRENT_MEDIA_ITEM,
                     Player.COMMAND_SEEK_BACK,
                     Player.COMMAND_SEEK_FORWARD,
                     Player.COMMAND_SEEK_TO_PREVIOUS,
-                    Player.COMMAND_SEEK_TO_NEXT -> true
+                    Player.COMMAND_SEEK_TO_NEXT,
+                    Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM,
+                    Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM -> true
                     else -> super.isCommandAvailable(command)
                 }
             }
 
+            override fun hasPreviousMediaItem(): Boolean = true
+            override fun hasNextMediaItem(): Boolean = true
             override fun getSeekBackIncrement(): Long = skipBackMs
             override fun getSeekForwardIncrement(): Long = skipForwardMs
 
-            override fun seekBack() {
-                seekBy(-skipBackMs)
-            }
-
-            override fun seekForward() {
-                seekBy(skipForwardMs)
-            }
-
-            override fun seekToPrevious() {
-                seekBy(-skipBackMs)
-            }
-
-            override fun seekToNext() {
-                seekBy(skipForwardMs)
-            }
-
-            override fun seekToPreviousMediaItem() {
-                seekBy(-skipBackMs)
-            }
-
-            override fun seekToNextMediaItem() {
-                seekBy(skipForwardMs)
-            }
-
-            private fun seekBy(deltaMs: Long) {
-                val dur = player.duration.takeIf { it > 0L } ?: Long.MAX_VALUE
-                val target = (player.currentPosition + deltaMs).coerceIn(0L, dur)
-                player.seekTo(target)
-                saveCurrentPosition(isPaused = !player.isPlaying)
-                pushServiceWidgetUpdate()
-            }
+            override fun seekBack() = seekBy(-skipBackMs)
+            override fun seekForward() = seekBy(skipForwardMs)
+            override fun seekToPrevious() = seekBy(-skipBackMs)
+            override fun seekToNext() = seekBy(skipForwardMs)
+            override fun seekToPreviousMediaItem() = seekBy(-skipBackMs)
+            override fun seekToNextMediaItem() = seekBy(skipForwardMs)
         }
 
         val openAppIntent = PendingIntent.getActivity(
@@ -251,13 +248,20 @@ class NoAgendaPlaybackService : MediaLibraryService() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
+        val customButtons = AndroidAutoLibraryCallback.buildCarCustomLayout()
+
         val autoCallback = AndroidAutoLibraryCallback(
             scope = serviceScope,
             repository = repo,
-            onCustomToggleCommand = { action, enabled ->
+            customLayoutButtons = customButtons,
+            onCustomCommandAction = { action, args ->
                 when (action) {
-                    CMD_SET_SKIP_SILENCE -> player.skipSilenceEnabled = enabled
+                    CMD_SKIP_BACK -> seekBy(-skipBackMs)
+                    CMD_SKIP_FORWARD -> seekBy(skipForwardMs)
+                    CMD_CYCLE_SPEED -> cyclePlaybackSpeed()
+                    CMD_SET_SKIP_SILENCE -> player.skipSilenceEnabled = args.getBoolean(ARG_ENABLED, false)
                     CMD_SET_VOLUME_BOOST -> {
+                        val enabled = args.getBoolean(ARG_ENABLED, false)
                         volumeBoostEnabled = enabled
                         applyVolumeBoost(enabled)
                     }
@@ -267,7 +271,31 @@ class NoAgendaPlaybackService : MediaLibraryService() {
 
         mediaLibrarySession = MediaLibrarySession.Builder(this, carFriendlyPlayer, autoCallback)
             .setSessionActivity(openAppIntent)
+            .setBitmapLoader(CoilBitmapLoader(this))
+            .setCustomLayout(customButtons)
+            .setSessionExtras(AndroidAutoLibraryCallback.buildSessionExtras())
+            .setShowPlayButtonIfPlaybackIsSuppressed(true)
             .build()
+    }
+
+    private fun seekBy(deltaMs: Long) {
+        if (player.currentMediaItem == null) return
+        val dur = player.duration.takeIf { it > 0L } ?: Long.MAX_VALUE
+        val target = (player.currentPosition + deltaMs).coerceIn(0L, dur)
+        player.seekTo(target)
+        saveCurrentPosition(isPaused = !player.isPlaying)
+        pushServiceWidgetUpdate()
+    }
+
+    private fun cyclePlaybackSpeed() {
+        val current = player.playbackParameters.speed
+        val nextIdx = SPEED_CYCLE.indexOfFirst { it > current + 0.05f }.let { if (it < 0) 0 else it }
+        val nextSpeed = SPEED_CYCLE[nextIdx]
+        player.playbackParameters = PlaybackParameters(nextSpeed)
+        val repo = (application as NoAgendaApp).container.repository
+        serviceScope.launch {
+            repo.prefs.setPlaybackSpeed(nextSpeed)
+        }
     }
 
     private fun attachLoudnessEnhancer(audioSessionId: Int) {
@@ -275,7 +303,7 @@ class NoAgendaPlaybackService : MediaLibraryService() {
         runCatching {
             loudnessEnhancer?.release()
             loudnessEnhancer = LoudnessEnhancer(audioSessionId).apply {
-                setTargetGain(650) // +6.5 dB vocal clarity boost
+                setTargetGain(650)
                 enabled = volumeBoostEnabled
             }
         }
@@ -336,7 +364,6 @@ class NoAgendaPlaybackService : MediaLibraryService() {
             return
         }
 
-        // Cold-start resume straight from Home Screen Widget or Android Auto!
         serviceScope.launch {
             val app = application as NoAgendaApp
             val repo = app.container.repository
@@ -391,12 +418,7 @@ class NoAgendaPlaybackService : MediaLibraryService() {
             handleWidgetPlayPause()
             return
         }
-        val deltaMs = if (forward) skipForwardMs else -skipBackMs
-        val dur = player.duration.takeIf { it > 0L } ?: Long.MAX_VALUE
-        val target = (player.currentPosition + deltaMs).coerceIn(0L, dur)
-        player.seekTo(target)
-        saveCurrentPosition(isPaused = !player.isPlaying)
-        pushServiceWidgetUpdate()
+        seekBy(if (forward) skipForwardMs else -skipBackMs)
     }
 
     private fun pushServiceWidgetUpdate() {
