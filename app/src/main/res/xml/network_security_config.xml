@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <base-config cleartextTrafficPermitted="false">
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </base-config>
+    <!-- Official No Agenda RSS, show notes, and legacy archive endpoints served over HTTP -->
+    <domain-config cleartextTrafficPermitted="true">
+        <domain includeSubdomains="true">nashownotes.com</domain>
+        <domain includeSubdomains="true">noagendanotes.com</domain>
+        <domain includeSubdomains="true">adam.curry.com</domain>
+        <domain includeSubdomains="true">noagendashow.net</domain>
+        <domain includeSubdomains="true">noagendastream.com</domain>
+        <domain includeSubdomains="true">dhunplugged.com</domain>
+        <domain includeSubdomains="true">bingit.io</domain>
+        <domain includeSubdomains="true">noagendle.com</domain>
+    </domain-config>
+</network-security-config>
