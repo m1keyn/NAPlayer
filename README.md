@@ -4,7 +4,7 @@ A dedicated Android podcast player built exclusively for the complete **No Agend
 
 ## Download & Install on Android
 
-1. Tap **[Download NoAgendaArchive-v1.1.1.apk](https://github.com/m1keyn/NAPlayer/raw/main/releases/NoAgendaArchive-v1.1.1.apk)** on your Android phone.
+1. Tap **[Download NoAgendaArchive-v1.1.2.apk](https://github.com/m1keyn/NAPlayer/raw/main/releases/NoAgendaArchive-v1.1.2.apk)** on your Android phone.
 2. Tap the downloaded APK in your browser/Files app.
 3. If Android prompts you, enable **Install unknown apps** for your browser or Files app, then tap **Install**.
 
@@ -17,7 +17,7 @@ Because Android Auto hides non-Play-Store apps by default until enabled once:
 
 ## Key Features
 
-- **Home Screen Widget**: Resizable 4×2 Midnight Broadcast widget with live episode & Podcasting 2.0 chapter art, progress bar, Play/Pause (with cold-start resume even if the app was closed), Skip Back/Forward, and 1-tap Show Notes button.
+- **Home Screen Widget (1-Row & 2-Row Responsive)**: Resizes all the way down to a sleek 1-row (`4×1`) player bar or stretches to a full 2-row (`4×2`) card with Show Notes button — featuring live episode & Podcasting 2.0 chapter art, progress bar, Play/Pause with cold-start resume, and Skip Back/Forward.
 - **Android Auto Ready**: Full Media3 `MediaLibraryService` car browse tree (*Continue Listening*, *Latest Episodes*, *Downloads*, *Up Next Queue*, *Browse by Year 2007–2026*, *Favorites*), episode completion progress badges, Google Assistant voice search, auto-resume on tap, and steering-wheel skip intervals.
 - **Complete 1,917-Episode Archive**: Syncs all episodes from `noagendashow.net/podcast/all/` (including `.5` / `.6` specials) into a fast local Room database with year filtering, binge order (`1 → 1916` or `1916 → 1`), and quick **Jump to Episode #**.
 - **Exact Resume on Launch**: Remembers the last played episode and exact millisecond position (plus progress for every episode) and restores it automatically on launch, with configurable Smart Rewind and optional Auto-Play.

@@ -14,6 +14,8 @@ import android.graphics.PorterDuffXfermode
 import android.graphics.Rect
 import android.graphics.RectF
 import android.net.Uri
+import android.os.Build
+import android.util.SizeF
 import android.widget.RemoteViews
 import androidx.core.graphics.drawable.toBitmap
 import coil.imageLoader
@@ -57,8 +59,7 @@ object NoAgendaWidgetUpdater {
 
         scope.launch {
             val artBitmap = loadRoundedArtwork(appContext, snapshot.artworkUrl)
-            val views = buildRemoteViews(appContext, snapshot, artBitmap)
-            manager.updateAppWidget(ids, views)
+            pushToWidgetIds(appContext, manager, ids, snapshot, artBitmap)
         }
     }
 
@@ -110,8 +111,38 @@ object NoAgendaWidgetUpdater {
             }
 
             val artBitmap = loadRoundedArtwork(appContext, snapshot.artworkUrl)
-            val views = buildRemoteViews(appContext, snapshot, artBitmap)
-            manager.updateAppWidget(ids, views)
+            pushToWidgetIds(appContext, manager, ids, snapshot, artBitmap)
+        }
+    }
+
+    private fun pushToWidgetIds(
+        context: Context,
+        manager: AppWidgetManager,
+        ids: IntArray,
+        snapshot: WidgetSnapshot,
+        artworkBitmap: Bitmap?
+    ) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            val compactViews = buildCompactRemoteViews(context, snapshot, artworkBitmap)
+            val expandedViews = buildExpandedRemoteViews(context, snapshot, artworkBitmap)
+            val responsiveViews = RemoteViews(
+                mapOf(
+                    SizeF(180f, 40f) to compactViews,
+                    SizeF(250f, 100f) to expandedViews
+                )
+            )
+            manager.updateAppWidget(ids, responsiveViews)
+        } else {
+            for (id in ids) {
+                val options = manager.getAppWidgetOptions(id)
+                val minHeightDp = options.getInt(AppWidgetManager.OPTION_APPWIDGET_MIN_HEIGHT, 60)
+                val views = if (minHeightDp < 95) {
+                    buildCompactRemoteViews(context, snapshot, artworkBitmap)
+                } else {
+                    buildExpandedRemoteViews(context, snapshot, artworkBitmap)
+                }
+                manager.updateAppWidget(id, views)
+            }
         }
     }
 
@@ -168,7 +199,36 @@ object NoAgendaWidgetUpdater {
         return output
     }
 
-    private fun buildRemoteViews(
+    private fun buildCompactRemoteViews(
+        context: Context,
+        snapshot: WidgetSnapshot,
+        artworkBitmap: Bitmap?
+    ): RemoteViews {
+        val views = RemoteViews(context.packageName, R.layout.widget_no_agenda_player_compact)
+
+        val compactTitle = if (snapshot.episodeCode != null) {
+            "#${snapshot.episodeCode}: ${snapshot.title}"
+        } else {
+            snapshot.title
+        }
+        views.setTextViewText(R.id.widget_title, compactTitle)
+
+        val compactMeta = when {
+            snapshot.durationMs > 0L -> "${TimeFormat.formatMillis(snapshot.positionMs)} / ${TimeFormat.formatMillis(snapshot.durationMs)}"
+            snapshot.positionMs > 0L -> TimeFormat.formatMillis(snapshot.positionMs)
+            else -> snapshot.subtitle
+        }
+        views.setTextViewText(R.id.widget_time, compactMeta)
+        views.setTextColor(
+            R.id.widget_time,
+            if (snapshot.isPlaying) Color.parseColor("#FF51D4A3") else Color.parseColor("#FF9FB0C2")
+        )
+
+        bindCommonViews(context, views, snapshot, artworkBitmap)
+        return views
+    }
+
+    private fun buildExpandedRemoteViews(
         context: Context,
         snapshot: WidgetSnapshot,
         artworkBitmap: Bitmap?
@@ -198,6 +258,29 @@ object NoAgendaWidgetUpdater {
         }
         views.setTextViewText(R.id.widget_time, timeText)
 
+        bindCommonViews(context, views, snapshot, artworkBitmap)
+
+        // Direct Show Notes Website button (present in expanded 2-row layout)
+        val notesIntent = Intent(Intent.ACTION_VIEW, Uri.parse(snapshot.shownotesUrl)).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK
+        }
+        val notesPi = PendingIntent.getActivity(
+            context,
+            104,
+            notesIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        views.setOnClickPendingIntent(R.id.widget_btn_shownotes, notesPi)
+
+        return views
+    }
+
+    private fun bindCommonViews(
+        context: Context,
+        views: RemoteViews,
+        snapshot: WidgetSnapshot,
+        artworkBitmap: Bitmap?
+    ) {
         val progress = if (snapshot.durationMs > 0L) {
             ((snapshot.positionMs * 1000L) / snapshot.durationMs).toInt().coerceIn(0, 1000)
         } else 0
@@ -214,7 +297,6 @@ object NoAgendaWidgetUpdater {
             if (snapshot.isPlaying) R.drawable.ic_widget_pause else R.drawable.ic_widget_play
         )
 
-        // Open full player when tapping artwork, text, or card background
         val openAppIntent = Intent(context, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
             putExtra(MainActivity.EXTRA_OPEN_PLAYER, snapshot.episodeCode != null)
@@ -229,7 +311,6 @@ object NoAgendaWidgetUpdater {
         views.setOnClickPendingIntent(R.id.widget_artwork, openAppPi)
         views.setOnClickPendingIntent(R.id.widget_text_container, openAppPi)
 
-        // Transport broadcasts (handled by NoAgendaWidgetProvider -> NoAgendaPlaybackService)
         views.setOnClickPendingIntent(
             R.id.widget_btn_play_pause,
             broadcastActionPendingIntent(context, NoAgendaWidgetProvider.ACTION_PLAY_PAUSE, 101)
@@ -242,20 +323,6 @@ object NoAgendaWidgetUpdater {
             R.id.widget_btn_skip_forward,
             broadcastActionPendingIntent(context, NoAgendaWidgetProvider.ACTION_SKIP_FORWARD, 103)
         )
-
-        // Direct Show Notes Website button
-        val notesIntent = Intent(Intent.ACTION_VIEW, Uri.parse(snapshot.shownotesUrl)).apply {
-            flags = Intent.FLAG_ACTIVITY_NEW_TASK
-        }
-        val notesPi = PendingIntent.getActivity(
-            context,
-            104,
-            notesIntent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-        views.setOnClickPendingIntent(R.id.widget_btn_shownotes, notesPi)
-
-        return views
     }
 
     private fun broadcastActionPendingIntent(context: Context, action: String, requestCode: Int): PendingIntent {
